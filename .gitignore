@@ -11,3 +11,24 @@ __pycache__/
 .worktrees/
 roadmap.md
 .env
+
+# Local and generated files
+.worktree/
+graphify-out/
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.coverage
+htmlcov/
+.idea/
