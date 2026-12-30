@@ -1,0 +1,276 @@
+name: Retention
+
+on:
+  schedule:
+    - cron: "23 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show what would be deleted without changing anything
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: retention
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    env:
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.repository }}
+      # Comma-separated GHCR package names. Empty means the lowercase repository name.
+      # Example: PACKAGES: "my-app,my-worker"
+      PACKAGES: "tgmyhomescanbot"
+      KEEP_IMAGES: "2"
+      KEEP_RELEASES: "2"
+      DRY_RUN: ${{ inputs.dry_run }}
+      # Packages pushed with a PAT are not linked to the repository and need a PAT
+      # with write:packages and delete:packages instead of github.token.
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Delete old packages and releases
+        run: |
+          python3 - <<'PY'
+          import base64
+          import concurrent.futures
+          import json
+          import os
+          import threading
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          OWNER = os.environ["OWNER"]
+          REPO = os.environ["REPO"]
+          TOKEN = os.environ["GH_TOKEN"]
+          DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+          KEEP_IMAGES = int(os.environ.get("KEEP_IMAGES", "2"))
+          KEEP_RELEASES = int(os.environ.get("KEEP_RELEASES", "2"))
+          PACKAGES = [p.strip() for p in os.environ.get("PACKAGES", "").split(",") if p.strip()]
+          if not PACKAGES:
+              PACKAGES = [REPO.split("/", 1)[1].lower()]
+
+          API = "https://api.github.com"
+          ACCEPT_MANIFEST = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+
+
+          def http(method, url, data=None, headers=None):
+              req_headers = {
+                  "Authorization": f"Bearer {TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "repository-retention",
+              }
+              if headers:
+                  req_headers.update(headers)
+              body = None if data is None else json.dumps(data).encode()
+              for attempt in range(6):
+                  req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as response:
+                          return response.status, response.read()
+                  except urllib.error.HTTPError as error:
+                      error_body = error.read()
+                      if error.code in (403, 429):
+                          retry_after = error.headers.get("Retry-After")
+                          reset = error.headers.get("X-RateLimit-Reset")
+                          wait = None
+                          if error.headers.get("X-RateLimit-Remaining") == "0" and reset:
+                              wait = max(5, int(reset) - int(time.time()) + 3)
+                          elif retry_after:
+                              wait = max(5, int(retry_after) + 2)
+                          elif b"rate limit" in error_body.lower() or b"secondary" in error_body.lower():
+                              wait = 30 * (attempt + 1)
+                          if wait:
+                              print(f"rate limited {method} {url.split('?')[0]}; sleep {wait}s", flush=True)
+                              time.sleep(wait)
+                              continue
+                      if error.code >= 500:
+                          time.sleep(5 * (attempt + 1))
+                          continue
+                      return error.code, error_body
+                  except (TimeoutError, urllib.error.URLError):
+                      if attempt == 5:
+                          raise
+                      time.sleep(5 * (attempt + 1))
+              raise RuntimeError(f"{method} {url}: retries exhausted")
+
+
+          def api_json(path):
+              status, body = http("GET", API + path)
+              if status == 404:
+                  return None
+              if status >= 300:
+                  raise RuntimeError(f"GET {path}: HTTP {status} {body[:300]!r}")
+              return json.loads(body)
+
+
+          def package_versions_path(package):
+              if TOKEN.startswith("ghs_"):
+                  return f"/users/{OWNER}/packages/container/{package}/versions"
+              return f"/user/packages/container/{package}/versions"
+
+
+          def list_versions(package):
+              path = package_versions_path(package)
+              versions = []
+              page = 1
+              while True:
+                  data = api_json(f"{path}?per_page=100&page={page}")
+                  if data is None:
+                      return None
+                  versions.extend(data)
+                  if len(data) < 100:
+                      return versions
+                  page += 1
+
+
+          class Registry:
+              def __init__(self, package):
+                  self.package = package
+                  self.lock = threading.Lock()
+                  self.token = None
+                  self.expires = 0.0
+
+              def get_token(self, refresh=False):
+                  with self.lock:
+                      if not refresh and self.token and time.time() < self.expires - 30:
+                          return self.token
+                      last = ""
+                      for user in (OWNER, os.environ.get("GITHUB_ACTOR", "")):
+                          if not user:
+                              continue
+                          basic = base64.b64encode(f"{user}:{TOKEN}".encode()).decode()
+                          request = urllib.request.Request(
+                              f"https://ghcr.io/token?service=ghcr.io&scope=repository:{OWNER.lower()}/{self.package}:pull",
+                              headers={"Authorization": f"Basic {basic}"},
+                          )
+                          try:
+                              with urllib.request.urlopen(request, timeout=30) as response:
+                                  self.token = json.load(response)["token"]
+                                  self.expires = time.time() + 240
+                                  return self.token
+                          except urllib.error.HTTPError as error:
+                              last = f"HTTP {error.code}"
+                      raise RuntimeError(f"GHCR token for {self.package} failed: {last}")
+
+              def manifest(self, digest):
+                  for attempt in range(2):
+                      token = self.get_token(refresh=attempt > 0)
+                      request = urllib.request.Request(
+                          f"https://ghcr.io/v2/{OWNER.lower()}/{self.package}/manifests/{digest}",
+                          headers={"Authorization": f"Bearer {token}", "Accept": ACCEPT_MANIFEST},
+                      )
+                      try:
+                          with urllib.request.urlopen(request, timeout=60) as response:
+                              return json.load(response)
+                      except urllib.error.HTTPError as error:
+                          if error.code == 401 and attempt == 0:
+                              continue
+                          raise RuntimeError(f"manifest {self.package}@{digest}: HTTP {error.code}")
+                  raise RuntimeError(f"manifest {self.package}@{digest}: authentication failed")
+
+
+          def cleanup_package(package):
+              versions = list_versions(package)
+              if versions is None:
+                  print(f"{package}: package not found, skipping", flush=True)
+                  return
+              if not versions:
+                  return
+              registry = Registry(package)
+              manifests = {}
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                  futures = {executor.submit(registry.manifest, version["name"]): version for version in versions}
+                  for future in concurrent.futures.as_completed(futures):
+                      manifests[futures[future]["name"]] = future.result()
+              children = set()
+              for manifest in manifests.values():
+                  for child in manifest.get("manifests") or []:
+                      children.add(child.get("digest"))
+              roots = [version for version in versions if version["name"] not in children]
+              roots.sort(key=lambda version: (version.get("created_at") or "", version["id"]), reverse=True)
+              keep_roots = roots[:KEEP_IMAGES]
+              protected = set()
+              stack = [version["name"] for version in keep_roots]
+              while stack:
+                  digest = stack.pop()
+                  if digest in protected:
+                      continue
+                  protected.add(digest)
+                  for child in manifests[digest].get("manifests") or []:
+                      stack.append(child.get("digest"))
+              drop = [version for version in versions if version["name"] not in protected]
+              kept_tags = [
+                  (version.get("metadata", {}).get("container", {}).get("tags") or [])
+                  for version in keep_roots
+              ]
+              print(f"{package}: versions={len(versions)} roots={len(roots)} keep_tags={kept_tags} delete={len(drop)}", flush=True)
+              if DRY_RUN:
+                  return
+              path = package_versions_path(package)
+              deleted = 0
+              for version in drop:
+                  status, body = http("DELETE", f"{API}{path}/{version['id']}")
+                  if status in (204, 404):
+                      deleted += 1
+                      continue
+                  if status == 403:
+                      print(f"{package}: cannot delete version {version['id']} (HTTP 403): {body[:200]!r}", flush=True)
+                      continue
+                  raise RuntimeError(f"delete {package} version {version['id']}: HTTP {status} {body[:300]!r}")
+              print(f"{package}: deleted={deleted}", flush=True)
+
+
+          def cleanup_releases():
+              releases = []
+              page = 1
+              while True:
+                  data = api_json(f"/repos/{OWNER}/{REPO}/releases?per_page=100&page={page}")
+                  if data is None:
+                      break
+                  releases.extend(data)
+                  if len(data) < 100:
+                      break
+                  page += 1
+              releases.sort(key=lambda release: (release.get("created_at") or "", release["id"]), reverse=True)
+              drop = releases[KEEP_RELEASES:]
+              kept_tags = [release.get("tag_name") for release in releases[:KEEP_RELEASES]]
+              print(f"releases: total={len(releases)} keep={kept_tags} delete={len(drop)}", flush=True)
+              if DRY_RUN:
+                  return
+              deleted = 0
+              for release in drop:
+                  status, body = http("DELETE", f"{API}/repos/{OWNER}/{REPO}/releases/{release['id']}")
+                  if status not in (204, 404):
+                      raise RuntimeError(f"delete release {release['id']}: HTTP {status} {body[:300]!r}")
+                  tag = release.get("tag_name")
+                  if tag:
+                      quoted = urllib.parse.quote(tag, safe="/")
+                      status, body = http("DELETE", f"{API}/repos/{OWNER}/{REPO}/git/refs/tags/{quoted}")
+                      if status not in (204, 404, 422):
+                          raise RuntimeError(f"delete tag {tag}: HTTP {status} {body[:300]!r}")
+                  deleted += 1
+              print(f"releases: deleted={deleted}", flush=True)
+
+
+          for package in PACKAGES:
+              cleanup_package(package)
+          cleanup_releases()
+          print(f"done dry_run={DRY_RUN}", flush=True)
+          PY
